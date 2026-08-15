@@ -49,3 +49,10 @@ DISPLAY=:0 XAUTHORITY="$HOME/.Xauthority" XDG_SESSION_TYPE=x11 \
 Live hotkey/application тесты изменяют XFCE только внутри защищённого цикла
 `takeover → test → restore` и аварийно отказываются начинать работу, если уже
 обнаружена активная резервная копия takeover.
+
+## Публикация
+
+Исходники опубликованы в публичном MIT-репозитории
+[`egorKara/xfce-screenshot-tool`](https://github.com/egorKara/xfce-screenshot-tool).
+Основная ветка — `main`; GitHub Actions запускает 43 модульных теста при push и
+pull request, а также вручную через `workflow_dispatch`.
