@@ -1,0 +1,28 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install GTK runtime
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes \
+            gir1.2-gtk-3.0 \
+            gir1.2-notify-0.7 \
+            libgdk-pixbuf-2.0-0 \
+            libx11-6 \
+            python3-gi
+
+      - name: Run unit tests
+        run: python3 -m unittest discover -s tests -p 'test_*.py' -v

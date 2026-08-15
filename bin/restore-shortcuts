@@ -1,0 +1,30 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from screenshot_tool.errors import ScreenshotToolError
+from screenshot_tool.xfce import XfceShortcutManager
+
+
+def main() -> int:
+    try:
+        conflicts = XfceShortcutManager().restore()
+    except ScreenshotToolError as exc:
+        print(f"Не удалось восстановить сочетания XFCE: {exc}", file=sys.stderr)
+        return 1
+    if conflicts:
+        print("Новые пользовательские назначения сохранены без изменений:")
+        for path in conflicts:
+            print(f"  {path}")
+    else:
+        print("Исходные сочетания XFCE восстановлены (или активной копии не было).")
+    return 0
+
+
+raise SystemExit(main())

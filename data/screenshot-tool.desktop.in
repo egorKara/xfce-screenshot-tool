@@ -1,0 +1,34 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Screenshot Tool
+Name[ru]=Снимок экрана
+Comment=Capture the screen, active window, or a selected region
+Comment[ru]=Захват всего экрана, активного окна или выбранной области
+Exec=@LAUNCHER@ --menu
+Icon=camera-photo
+Terminal=false
+Categories=Utility;
+OnlyShowIn=XFCE;
+StartupNotify=true
+Actions=Full;Active;Region;Settings;
+
+[Desktop Action Full]
+Name=Capture whole screen
+Name[ru]=Захватить весь экран
+Exec=@LAUNCHER@ --action full
+
+[Desktop Action Active]
+Name=Capture active window
+Name[ru]=Захватить активное окно
+Exec=@LAUNCHER@ --action active
+
+[Desktop Action Region]
+Name=Select region
+Name[ru]=Выбрать область
+Exec=@LAUNCHER@ --action region
+
+[Desktop Action Settings]
+Name=Settings
+Name[ru]=Настройки
+Exec=@LAUNCHER@ --settings

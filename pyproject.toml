@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "xfce-screenshot-tool"
+version = "0.1.0"
+description = "GTK screenshot utility for XFCE/X11"
+readme = "README.md"
+requires-python = ">=3.11"
+license = {text = "MIT"}
+authors = [{name = "Local project"}]
+
+[project.scripts]
+screenshot-tool = "screenshot_tool.app:main"
+
+[tool.setuptools]
+packages = ["screenshot_tool"]

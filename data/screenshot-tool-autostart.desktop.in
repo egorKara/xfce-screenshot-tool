@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Screenshot Tool hotkeys
+Name[ru]=Горячие клавиши снимков экрана
+Comment=Keep screenshot hotkeys available in XFCE/X11
+Comment[ru]=Глобальные клавиши снимков экрана в XFCE/X11
+Exec=@LAUNCHER@ --daemon
+Icon=camera-photo
+Terminal=false
+OnlyShowIn=XFCE;
+X-GNOME-Autostart-enabled=true
+StartupNotify=false
