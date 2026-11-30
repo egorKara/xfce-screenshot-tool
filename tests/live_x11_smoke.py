@@ -24,7 +24,7 @@ gi.require_version("Gdk", "3.0")
 gi.require_version("GdkX11", "3.0")
 gi.require_version("GdkPixbuf", "2.0")
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gdk, GdkPixbuf, GdkX11, GLib, Gtk
+from gi.repository import Gdk, GdkPixbuf, GdkX11, Gtk
 
 from screenshot_tool.capture import Capturer
 from screenshot_tool.destinations import EditorExporter, copy_to_clipboard, save_pixbuf_atomic
@@ -54,7 +54,9 @@ def pixel(pixbuf, x: int, y: int) -> tuple[int, int, int]:
 
 
 def assert_color(actual, expected, tolerance=3):
-    assert all(abs(left - right) <= tolerance for left, right in zip(actual, expected)), (
+    assert all(
+        abs(left - right) <= tolerance for left, right in zip(actual, expected, strict=True)
+    ), (
         actual,
         expected,
     )
@@ -293,7 +295,9 @@ def main() -> int:
         nonlocal decorated_capture
         decorated_capture = capturer.capture_active(decorated_xid, set())
         actual = pixel(decorated_capture, *content_point)
-        return all(abs(left - right) <= 4 for left, right in zip(actual, (191, 26, 217)))
+        return all(
+            abs(left - right) <= 4 for left, right in zip(actual, (191, 26, 217), strict=True)
+        )
 
     pump_until(decorated_content_ready, timeout=3)
     print(

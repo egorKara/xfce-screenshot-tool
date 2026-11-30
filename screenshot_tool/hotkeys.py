@@ -28,20 +28,19 @@ class HotkeyManager:
     def _handler(self, _keystring: str, action: str) -> None:
         self.dispatch(action)
 
-    def _bind_set(self, bindings: dict[str, str]) -> tuple[bool, list[str]]:
+    def _bind_set(self, bindings: dict[str, str]) -> None:
         grabbed: list[str] = []
         try:
             for action, shortcut in bindings.items():
                 if not self.backend.bind(shortcut, self._callback, action):
-                    for bound in reversed(grabbed):
-                        self.backend.unbind(bound)
-                    return False, grabbed
+                    raise HotkeyError(
+                        f"Сочетание {shortcut} занято другим приложением"
+                    )
                 grabbed.append(shortcut)
         except Exception:
             for bound in reversed(grabbed):
                 self.backend.unbind(bound)
             raise
-        return True, grabbed
 
     def clear(self) -> None:
         for shortcut in self.current.values():
@@ -56,40 +55,20 @@ class HotkeyManager:
         previous = dict(self.current)
         self.clear()
         try:
-            success, _ = self._bind_set(normalized)
+            self._bind_set(normalized)
         except Exception as exc:
             try:
-                rollback_ok, _ = self._bind_set(previous)
+                self._bind_set(previous)
             except Exception as rollback_exc:
                 self.current = {}
                 raise HotkeyError(
                     f"Ошибка регистрации клавиш: {exc}; rollback также не удался: {rollback_exc}"
                 ) from exc
-            self.current = previous if rollback_ok else {}
-            if not rollback_ok:
-                raise HotkeyError(
-                    f"Ошибка регистрации клавиш: {exc}; прежний набор уже занят"
-                ) from exc
+            self.current = previous
+            if not previous:
+                raise HotkeyError(f"Ошибка регистрации клавиш: {exc}") from exc
             raise HotkeyError(
                 f"Ошибка регистрации клавиш: {exc}; прежние клавиши восстановлены"
             ) from exc
-        if success:
-            self.current = normalized
-            return dict(self.current)
-
-        try:
-            rollback_ok, _ = self._bind_set(previous)
-        except Exception as rollback_exc:
-            self.current = {}
-            raise HotkeyError(
-                f"Новое сочетание занято, rollback завершился ошибкой: {rollback_exc}"
-            ) from rollback_exc
-        if rollback_ok:
-            self.current = previous
-            raise HotkeyError(
-                "Одно из сочетаний занято другим приложением; прежние клавиши восстановлены"
-            )
-        self.current = {}
-        raise HotkeyError(
-            "Новое сочетание занято, а прежний набор уже перехвачен другим приложением"
-        )
+        self.current = normalized
+        return dict(self.current)

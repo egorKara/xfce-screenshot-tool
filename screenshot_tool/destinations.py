@@ -4,11 +4,12 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Callable
+from collections.abc import Callable
 
 import gi
 
@@ -17,8 +18,15 @@ gi.require_version("GdkPixbuf", "2.0")
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gdk, GdkPixbuf, Gtk
 
+from .background import run_in_background
 from .config import default_cache_dir
 from .errors import DestinationError
+
+
+# gdk-pixbuf's saver registry is not documented as thread-safe, so every encode in
+# this process is serialized; the clipboard's own GTK-side serialization is not
+# covered by this lock.
+_SAVE_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,7 +75,8 @@ def save_pixbuf_atomic(
         os.close(fd)
         fd = -1
         try:
-            pixbuf.savev(str(temp_path), "png", [], [])
+            with _SAVE_LOCK:
+                pixbuf.savev(str(temp_path), "png", [], [])
         except Exception as exc:
             raise DestinationError(f"Не удалось сформировать PNG: {exc}") from exc
         os.chmod(temp_path, 0o600, follow_symlinks=False)
@@ -101,6 +110,25 @@ def save_pixbuf_atomic(
             temp_path.unlink()
         except FileNotFoundError:
             pass
+
+
+def save_pixbuf_in_background(
+    pixbuf: GdkPixbuf.Pixbuf,
+    directory: Path,
+    preferred_name: str | None,
+    on_done: Callable[[Path | None, Exception | None], None],
+) -> threading.Thread:
+    """Encode and write the PNG on a worker thread.
+
+    The pixbuf is copied first (a cheap memory copy) so that the worker owns its pixels
+    exclusively and no GTK-side operation can touch them while they are being encoded.
+    """
+    snapshot = pixbuf.copy()
+    return run_in_background(
+        lambda: save_pixbuf_atomic(snapshot, directory, preferred_name),
+        on_done,
+        name="screenshot-tool-save",
+    )
 
 
 def copy_to_clipboard(
@@ -174,25 +202,35 @@ class EditorExporter:
                 raise DestinationError(f"Не удалось очистить {path}: {exc}") from exc
         return removed
 
-    def launch(
-        self,
-        pixbuf: GdkPixbuf.Pixbuf,
-        template: list[str],
-        max_age_days: int = 7,
-    ) -> tuple[DestinationResult, subprocess.Popen[bytes]]:
+    @staticmethod
+    def _resolve_executable(executable: str) -> str:
+        resolved = executable if os.path.isabs(executable) else shutil.which(executable)
+        if not resolved or not os.path.isfile(resolved) or not os.access(resolved, os.X_OK):
+            raise DestinationError(f"Исполняемый файл редактора не найден: {executable}")
+        return resolved
+
+    def validate_template(self, template: list[str]) -> None:
+        """Fail on a broken template or a missing executable before any encoding."""
+        argv = render_editor_argv(
+            template, Path(f"{self.FILE_PREFIX}placeholder{self.FILE_SUFFIX}")
+        )
+        self._resolve_executable(argv[0])
+
+    def save_copy(self, pixbuf: GdkPixbuf.Pixbuf, max_age_days: int = 7) -> Path:
+        """Clean the cache and write the PNG; safe to call from a worker thread."""
         self.cleanup(max_age_days)
         self._ensure_directory()
-        path = save_pixbuf_atomic(
+        return save_pixbuf_atomic(
             pixbuf,
             self.directory,
             preferred_name=f"{self.FILE_PREFIX}{int(self.clock())}{self.FILE_SUFFIX}",
         )
+
+    def launch_prepared(
+        self, path: Path, template: list[str]
+    ) -> tuple[DestinationResult, subprocess.Popen[bytes]]:
         argv = render_editor_argv(template, path)
-        executable = argv[0]
-        resolved = executable if os.path.isabs(executable) else shutil.which(executable)
-        if not resolved or not os.path.isfile(resolved) or not os.access(resolved, os.X_OK):
-            raise DestinationError(f"Исполняемый файл редактора не найден: {executable}")
-        argv[0] = resolved
+        argv[0] = self._resolve_executable(argv[0])
         try:
             process = subprocess.Popen(
                 argv,
@@ -206,3 +244,14 @@ class EditorExporter:
         except OSError as exc:
             raise DestinationError(f"Не удалось запустить редактор: {exc}") from exc
         return DestinationResult("Снимок передан в редактор", path), process
+
+    def launch(
+        self,
+        pixbuf: GdkPixbuf.Pixbuf,
+        template: list[str],
+        max_age_days: int = 7,
+    ) -> tuple[DestinationResult, subprocess.Popen[bytes]]:
+        """Synchronous convenience path: validate, save, spawn."""
+        self.validate_template(template)
+        path = self.save_copy(pixbuf, max_age_days)
+        return self.launch_prepared(path, template)

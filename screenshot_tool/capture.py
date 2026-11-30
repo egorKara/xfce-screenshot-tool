@@ -44,8 +44,16 @@ class Capturer:
         if own_window_ids and xid in own_window_ids:
             raise CaptureError("Активно окно самой утилиты; выберите внешнее окно")
         rect = self.context.window_rect(xid)
-        root_pixbuf, root_rect = self.snapshot_root()
-        return crop_pixbuf(root_pixbuf, rect.relative_to(root_rect))
+        # Read only the window area instead of grabbing the whole virtual root and
+        # copying a sub-pixbuf out of it: one allocation the size of the window
+        # rather than a full-screen buffer plus its copy.
+        local = rect.relative_to(self.context.root_rect())
+        pixbuf = Gdk.pixbuf_get_from_window(
+            self.context.root, local.x, local.y, local.width, local.height
+        )
+        if pixbuf is None:
+            raise CaptureError("X11 не вернул пиксели выбранного окна")
+        return pixbuf
 
     @staticmethod
     def crop_root_snapshot(
