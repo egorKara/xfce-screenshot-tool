@@ -18,8 +18,7 @@ import gi
 
 gi.require_version("Gdk", "3.0")
 gi.require_version("Gtk", "3.0")
-gi.require_version("Keybinder", "3.0")
-from gi.repository import Gdk, GLib, Gtk, Keybinder
+from gi.repository import Gdk, GLib, Gtk
 
 from screenshot_tool.errors import HotkeyError
 from screenshot_tool.hotkeys import HotkeyManager
@@ -201,7 +200,7 @@ def print_takeover_test(sender: XTestSender, backend: X11HotkeyBackend):
         for index, (keyval, modifiers, expected) in enumerate(cases, start=1):
             sender.send(keyval, modifiers)
             try:
-                pump_until(lambda: len(actions) >= index)
+                pump_until(lambda expected=index: len(actions) >= expected)
             except TimeoutError as exc:
                 raise AssertionError(
                     f"expected action {expected!r} at step {index}; received {actions!r}"

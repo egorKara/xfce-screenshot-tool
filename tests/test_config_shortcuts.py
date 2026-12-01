@@ -1,4 +1,3 @@
-import json
 import os
 import tempfile
 import unittest
@@ -7,7 +6,12 @@ from unittest import mock
 
 from screenshot_tool.config import ConfigStore, Settings
 from screenshot_tool.errors import ConfigError, HotkeyError
-from screenshot_tool.shortcuts import DEFAULT_HOTKEYS, normalize_bindings, normalize_shortcut
+from screenshot_tool.shortcuts import (
+    DEFAULT_HOTKEYS,
+    normalize_bindings,
+    normalize_shortcut,
+    split_shortcut,
+)
 
 
 class ShortcutTests(unittest.TestCase):
@@ -22,6 +26,15 @@ class ShortcutTests(unittest.TestCase):
         duplicate["active"] = "Print"
         with self.assertRaises(HotkeyError):
             normalize_bindings(duplicate)
+
+    def test_split_shortcut_separates_modifiers_from_key(self):
+        self.assertEqual(split_shortcut("<Primary><Shift>Print"), (["Primary", "Shift"], "Print"))
+        self.assertEqual(split_shortcut("Print"), ([], "Print"))
+        self.assertEqual(split_shortcut("  <Alt>F12  "), (["Alt"], "F12"))
+
+    def test_unterminated_modifier_is_rejected(self):
+        with self.assertRaisesRegex(HotkeyError, "Некорректное сочетание"):
+            normalize_shortcut("<Alt Print")
 
     def test_invalid_modifier_is_rejected(self):
         with self.assertRaises(HotkeyError):

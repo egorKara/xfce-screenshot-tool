@@ -3,6 +3,7 @@ from __future__ import annotations
 import dataclasses
 import os
 import sys
+from collections.abc import Callable
 import time
 from pathlib import Path
 
@@ -13,25 +14,40 @@ gi.require_version("Gtk", "3.0")
 gi.require_version("Notify", "0.7")
 from gi.repository import Gdk, Gio, GLib, Gtk, Notify
 
+from .background import run_in_background
 from .capture import Capturer
 from .config import ConfigStore, Settings
-from .destinations import EditorExporter, copy_to_clipboard, save_pixbuf_atomic, timestamped_name
+from .destinations import (
+    EditorExporter,
+    copy_to_clipboard,
+    save_pixbuf_in_background,
+    timestamped_name,
+)
 from .errors import (
     ConfigError,
     DestinationError,
     HotkeyError,
     ScreenshotToolError,
-    XfceIntegrationError,
-    PlatformError,
 )
+from .geometry import Rect
 from .hotkeys import HotkeyManager
 from .ui import MainWindow, RegionSelector, SettingsDialog, show_error
+from .xdisplay import x11_display_reachable
 from .xfce import XfceShortcutManager
 from .x11 import X11Context
 from .x11_hotkeys import X11HotkeyBackend
 
 
 APPLICATION_ID = "io.github.local.ScreenshotTool"
+
+
+def notification_handler(callback: Callable[[], None]):
+    """Adapt a plain callback to libnotify's ``(notification, action, user_data)``."""
+
+    def handle(_notification, _action, _user_data):
+        callback()
+
+    return handle
 
 
 class ScreenshotApplication(Gtk.Application):
@@ -59,6 +75,12 @@ class ScreenshotApplication(Gtk.Application):
         self.held = False
         self.notify_initialized = False
         self.takeover_deadline = 0.0
+        # libnotify requires the notification object to outlive show(), otherwise the
+        # action buttons lose their callback storage.
+        self._live_notifications: list[object] = []
+        self.last_region_item = None
+        self._pending_capture: int | None = None
+        self._delay_notice = None
 
     def do_startup(self) -> None:
         Gtk.Application.do_startup(self)
@@ -68,7 +90,6 @@ class ScreenshotApplication(Gtk.Application):
             self.settings = self.config_store.load()
             self.context = X11Context()
             self.capturer = Capturer(self.context)
-            self.editor.cleanup(self.settings.editor_temp_max_age_days)
             self.hotkey_backend = X11HotkeyBackend()
             self.hotkeys = HotkeyManager(self.dispatch_action, self.hotkey_backend)
             self.main_window = MainWindow(
@@ -83,12 +104,21 @@ class ScreenshotApplication(Gtk.Application):
             self._try_initial_hotkeys()
             self.hold()
             self.held = True
-        except ConfigError as exc:
-            self.startup_error = str(exc)
-            self._cleanup_runtime()
+            # Housekeeping (an age scan of the editor cache) must not delay the tray
+            # icon or abort startup when the cache directory is unreadable.
+            GLib.idle_add(self._cleanup_editor_cache)
         except Exception as exc:
+            # Configuration, X11, notification and hotkey failures all end up here:
+            # the application stays in the tray-less degraded state and reports why.
             self.startup_error = str(exc)
             self._cleanup_runtime()
+
+    def _cleanup_editor_cache(self) -> bool:
+        try:
+            self.editor.cleanup(self.settings.editor_temp_max_age_days)
+        except ScreenshotToolError as exc:
+            print(f"Screenshot Tool: {exc}", file=sys.stderr)
+        return False
 
     def _try_initial_hotkeys(self) -> None:
         try:
@@ -109,24 +139,36 @@ class ScreenshotApplication(Gtk.Application):
         self.status_icon.connect("activate", lambda _icon: self.dispatch_action("menu"))
         self.status_icon.connect("popup-menu", self._popup_tray_menu)
 
-    def _popup_tray_menu(self, _icon, button: int, activate_time: int) -> None:
+    def _build_tray_menu(self) -> Gtk.Menu:
         menu = Gtk.Menu()
-        items = (
-            ("Сделать снимок…", lambda _item: self.dispatch_action("menu")),
-            ("Настройки…", lambda _item: self.open_settings()),
-            ("Включить горячие клавиши…", lambda _item: self.prompt_takeover(force=True)),
-            ("Восстановить клавиши XFCE", lambda _item: self.restore_xfce_shortcuts()),
-            ("Выход", lambda _item: self.quit_cleanly()),
-        )
-        for index, (label, callback) in enumerate(items):
-            if index == 4:
-                menu.append(Gtk.SeparatorMenuItem())
+
+        def add(label: str, callback) -> Gtk.MenuItem:
             item = Gtk.MenuItem(label=label)
             item.connect("activate", callback)
             menu.append(item)
+            return item
+
+        add("Сделать снимок…", lambda _item: self.dispatch_action("menu"))
+        self.last_region_item = add(
+            "Повторить последнюю область", lambda _item: self.dispatch_action("region-last")
+        )
+        self.last_region_item.set_sensitive(self.settings.last_region is not None)
+        add("Настройки…", lambda _item: self.open_settings())
+        add("Включить горячие клавиши…", lambda _item: self.prompt_takeover(force=True))
+        add("Восстановить клавиши XFCE", lambda _item: self.restore_xfce_shortcuts())
+        menu.append(Gtk.SeparatorMenuItem())
+        add("Выход", lambda _item: self.quit_cleanly())
         menu.show_all()
-        self.tray_menu = menu
-        menu.popup(None, None, None, None, button, activate_time)
+        return menu
+
+    def _popup_tray_menu(self, _icon, button: int, activate_time: int) -> None:
+        # Build once: the popup is stateless and rebuilding it on every right-click
+        # also created a fresh set of closures each time.
+        if self.tray_menu is None:
+            self.tray_menu = self._build_tray_menu()
+        if self.last_region_item is not None:
+            self.last_region_item.set_sensitive(self.settings.last_region is not None)
+        self.tray_menu.popup(None, None, None, None, button, activate_time)
 
     def do_activate(self) -> None:
         if self.startup_error:
@@ -155,9 +197,15 @@ class ScreenshotApplication(Gtk.Application):
             action = "quit"
         elif "--action" in args:
             index = args.index("--action")
-            if index + 1 >= len(args) or args[index + 1] not in ("menu", "active", "region", "full"):
+            if index + 1 >= len(args) or args[index + 1] not in (
+                "menu",
+                "active",
+                "region",
+                "full",
+                "region-last",
+            ):
                 command_line.printerr_literal(
-                    "--action: ожидалось menu, active, region или full\n"
+                    "--action: ожидалось menu, active, region, full или region-last\n"
                 )
                 return 2
             action = args[index + 1]
@@ -199,14 +247,75 @@ class ScreenshotApplication(Gtk.Application):
                 self.settings.menu_mode, self.settings.menu_destination
             )
             return
+        if action == "region-last":
+            self.capture_last_region()
+            return
         active_xid = self.remember_active_window() if action == "active" else None
         self._start_capture(action, self.settings.default_destination, active_xid)
 
+    def _schedule_capture(self, delay_ms: int, callback, *args) -> None:
+        """Schedule a capture, replacing one that has not fired yet.
+
+        Pressing Print twice used to queue two captures: the second one then caught the
+        first one's notification in the frame.
+        """
+        self._cancel_pending_capture()
+        self._pending_capture = GLib.timeout_add(delay_ms, callback, *args)
+
+    def _cancel_pending_capture(self) -> None:
+        if self._pending_capture is None:
+            return
+        try:
+            GLib.source_remove(self._pending_capture)
+        except Exception:
+            pass
+        self._pending_capture = None
+        notice, self._delay_notice = self._delay_notice, None
+        if notice is not None:
+            self._close_notice(notice)
+
+    @staticmethod
+    def _close_notice(notice) -> None:
+        try:
+            notice.close()
+        except Exception:
+            pass
+
+    def _hide_own_windows(self) -> None:
+        if self.main_window is not None:
+            self.main_window.hide()
+        Gdk.Display.get_default().flush()
+
     def capture_from_menu(self, mode: str, destination: str) -> None:
         active_xid = self.cached_active_xid if mode == "active" else None
-        self.main_window.hide()
-        Gdk.Display.get_default().flush()
-        GLib.timeout_add(120, self._delayed_capture, mode, destination, active_xid)
+        self._hide_own_windows()
+        self._schedule_capture(120, self._delayed_capture, mode, destination, active_xid)
+
+    def capture_last_region(self) -> None:
+        """Repeat the last interactive selection without touching the mouse."""
+        if self.settings.last_region is None:
+            self._notify("Нет сохранённой области: выделите её мышью")
+            self._start_capture("region", self.settings.default_destination)
+            return
+        self._hide_own_windows()
+        self._schedule_capture(120, self._delayed_last_region)
+
+    def _delayed_last_region(self) -> bool:
+        self._pending_capture = None
+        region = self.settings.last_region
+        if region is None:
+            return False
+        try:
+            snapshot, root_rect = self.capturer.snapshot_root()
+            pixbuf = self.capturer.crop_root_snapshot(snapshot, root_rect, Rect(*region))
+        except ScreenshotToolError as exc:
+            # Monitors get unplugged and layouts change: fall back to a fresh selection
+            # instead of failing a hotkey the user cannot fix any other way.
+            self._notify(f"Сохранённая область недоступна ({exc}); выделите её заново")
+            self._start_capture("region", self.settings.default_destination)
+            return False
+        self._deliver(pixbuf, self.settings.default_destination)
+        return False
 
     def save_menu_selection(self, mode: str, destination: str) -> None:
         if (mode, destination) == (
@@ -226,11 +335,40 @@ class ScreenshotApplication(Gtk.Application):
             return
         self.settings = candidate
 
-    def _delayed_capture(self, mode: str, destination: str, active_xid: int | None) -> bool:
-        self._start_capture(mode, destination, active_xid)
+    def _delayed_capture(
+        self,
+        mode: str,
+        destination: str,
+        active_xid: int | None,
+        delay_applied: bool = False,
+    ) -> bool:
+        self._pending_capture = None
+        self._start_capture(mode, destination, active_xid, delay_applied=delay_applied)
         return False
 
-    def _start_capture(self, mode: str, destination: str, active_xid: int | None = None) -> None:
+    def _start_capture(
+        self,
+        mode: str,
+        destination: str,
+        active_xid: int | None = None,
+        *,
+        delay_applied: bool = False,
+    ) -> None:
+        delay = self.settings.capture_delay_seconds
+        if delay > 0 and not delay_applied:
+            # The countdown bubble must be gone before the frame is read, otherwise a
+            # three-second delay would photograph its own notification.
+            notice = self._notify(
+                f"Снимок через {delay} с",
+                (("cancel-capture", "Отменить", self._cancel_pending_capture),),
+            )
+            self._delay_notice = notice
+            self._schedule_capture(
+                delay * 1000, self._delayed_capture, mode, destination, active_xid, True
+            )
+            if notice is not None:
+                GLib.timeout_add(max(delay * 1000 - 400, 0), self._close_notice, notice)
+            return
         try:
             if mode == "full":
                 self._deliver(self.capturer.capture_full(), destination)
@@ -262,11 +400,25 @@ class ScreenshotApplication(Gtk.Application):
     def _finish_region(self, snapshot, root_rect, selection, destination: str) -> None:
         try:
             pixbuf = self.capturer.crop_root_snapshot(snapshot, root_rect, selection)
+            self._remember_region(selection)
             self._deliver(pixbuf, destination)
         except ScreenshotToolError as exc:
             self._report_error("Снимок не сделан", str(exc))
         finally:
             self.selector = None
+
+    def _remember_region(self, selection: Rect) -> None:
+        values = [selection.x, selection.y, selection.width, selection.height]
+        if self.settings.last_region == values:
+            return
+        try:
+            candidate = dataclasses.replace(self.settings, last_region=values).validate()
+            self.config_store.save(candidate)
+        except ScreenshotToolError as exc:
+            # A failed write must never cost the user the screenshot they just took.
+            print(f"Screenshot Tool: {exc}", file=sys.stderr)
+            return
+        self.settings = candidate
 
     def _deliver(self, pixbuf, destination: str) -> None:
         try:
@@ -274,24 +426,75 @@ class ScreenshotApplication(Gtk.Application):
                 if self.settings.ask_filename:
                     self._choose_filename_and_save(pixbuf)
                     return
-                path = save_pixbuf_atomic(
-                    pixbuf, Path(self.settings.save_directory), timestamped_name()
+                # Encoding a 4K PNG takes hundreds of milliseconds, so it must not
+                # run on the GTK main loop; the worker reports back through an idle
+                # callback.
+                save_pixbuf_in_background(
+                    pixbuf,
+                    Path(self.settings.save_directory),
+                    timestamped_name(),
+                    self._on_saved,
                 )
-                self._notify(f"Снимок сохранён: {path}")
             elif destination == "clipboard":
                 result = copy_to_clipboard(pixbuf)
                 self._notify(result.message)
             elif destination == "editor":
-                result, _process = self.editor.launch(
-                    pixbuf,
-                    self.settings.editor_argv,
-                    self.settings.editor_temp_max_age_days,
-                )
-                self._notify(result.message)
+                template = list(self.settings.editor_argv)
+                # Fail before spending an encode on an editor that cannot start.
+                self.editor.validate_template(template)
+                self._export_to_editor(pixbuf, template)
             else:
                 raise DestinationError(f"Неизвестное назначение: {destination}")
         except ScreenshotToolError as exc:
             self._report_error("Не удалось отправить снимок", str(exc))
+
+    def _export_to_editor(self, pixbuf, template: list[str]) -> None:
+        exporter = self.editor
+        max_age_days = self.settings.editor_temp_max_age_days
+        snapshot = pixbuf.copy()
+        run_in_background(
+            lambda: exporter.save_copy(snapshot, max_age_days),
+            lambda path, error: self._on_editor_saved(template, path, error),
+            name="screenshot-tool-editor",
+        )
+
+    def _on_saved(self, path, error: Exception | None) -> None:
+        if error is not None:
+            self._report_error("Не удалось сохранить снимок", str(error))
+            return
+        saved = Path(path)
+        actions: list[tuple[str, str, Callable[[], None]]] = [
+            ("open-folder", "Открыть папку", lambda: self._open_folder(saved.parent))
+        ]
+        if self.settings.editor_argv:
+            actions.append(("edit", "В редактор", lambda: self._open_in_editor(saved)))
+        self._notify(f"Снимок сохранён: {saved}", tuple(actions))
+
+    @staticmethod
+    def _open_folder(directory: Path) -> None:
+        try:
+            Gio.AppInfo.launch_default_for_uri(str(directory.resolve().as_uri()), None)
+        except Exception as exc:
+            print(f"Screenshot Tool: не удалось открыть {directory}: {exc}", file=sys.stderr)
+
+    def _open_in_editor(self, path: Path) -> None:
+        try:
+            self.editor.launch_prepared(path, self.settings.editor_argv)
+        except ScreenshotToolError as exc:
+            self._report_error("Не удалось открыть редактор", str(exc))
+
+    def _on_editor_saved(
+        self, template: list[str], path, error: Exception | None
+    ) -> None:
+        if error is not None:
+            self._report_error("Не удалось отправить снимок", str(error))
+            return
+        try:
+            result, _process = self.editor.launch_prepared(path, template)
+        except ScreenshotToolError as exc:
+            self._report_error("Не удалось отправить снимок", str(exc))
+            return
+        self._notify(result.message)
 
     def _choose_filename_and_save(self, pixbuf) -> None:
         dialog = Gtk.FileChooserDialog(
@@ -314,11 +517,9 @@ class ScreenshotApplication(Gtk.Application):
         if selected is None:
             self._notify("Сохранение отменено")
             return
-        try:
-            path = save_pixbuf_atomic(pixbuf, selected.parent, selected.name)
-            self._notify(f"Снимок сохранён: {path}")
-        except ScreenshotToolError as exc:
-            self._report_error("Не удалось сохранить снимок", str(exc))
+        # Same off-thread encode as the default destination: choosing a file name
+        # must not buy the user another 400 ms of frozen UI.
+        save_pixbuf_in_background(pixbuf, selected.parent, selected.name, self._on_saved)
 
     def open_settings(self) -> None:
         self.main_window.show_all()
@@ -466,11 +667,32 @@ class ScreenshotApplication(Gtk.Application):
         except ScreenshotToolError as exc:
             self._report_error("Не удалось восстановить XFCE", str(exc))
 
-    def _notify(self, message: str) -> None:
+    def _notify(
+        self, message: str, actions: tuple[tuple[str, str, Callable[[], None]], ...] = ()
+    ):
+        """Show a notification; returns it, because libnotify drops action handlers
+        unless the object stays alive."""
         try:
-            Notify.Notification.new("Screenshot Tool", message, "camera-photo").show()
+            notification = Notify.Notification.new("Screenshot Tool", message, "camera-photo")
         except Exception:
             print(message, file=sys.stderr)
+            return None
+        for action_id, label, callback in actions:
+            try:
+                notification.add_action(action_id, label, notification_handler(callback), None)
+            except Exception:
+                # Not every notification daemon implements actions; the plain
+                # message is still worth showing.
+                continue
+        try:
+            notification.show()
+        except Exception:
+            print(message, file=sys.stderr)
+            return None
+        if actions:
+            self._live_notifications.append(notification)
+            del self._live_notifications[:-8]
+        return notification
 
     def _report_error(self, title: str, message: str) -> None:
         if self.main_window and self.main_window.get_visible():
@@ -510,14 +732,19 @@ def main(argv: list[str] | None = None) -> int:
     if not os.environ.get("DISPLAY"):
         print("Screenshot Tool: переменная DISPLAY не задана; нужен сеанс XFCE/X11", file=sys.stderr)
         return 1
-    probe = Gdk.Display.open(os.environ["DISPLAY"])
-    if probe is None:
-        print(
-            f"Screenshot Tool: дисплей {os.environ['DISPLAY']} недоступен; проверьте XAUTHORITY",
-            file=sys.stderr,
-        )
-        return 1
-    probe.close()
+    display = os.environ["DISPLAY"]
+    if not x11_display_reachable(display):
+        # The socket probe is only advisory, so a negative answer is confirmed with
+        # GDK before refusing to start. A working display pays microseconds here
+        # instead of the 5-15 ms a full Gdk.Display.open() costs on every launch.
+        probe = Gdk.Display.open(display)
+        if probe is None:
+            print(
+                f"Screenshot Tool: дисплей {display} недоступен; проверьте XAUTHORITY",
+                file=sys.stderr,
+            )
+            return 1
+        probe.close()
     application = ScreenshotApplication()
     try:
         return application.run(argv or sys.argv)

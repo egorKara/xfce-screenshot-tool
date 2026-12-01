@@ -25,5 +25,14 @@ jobs:
             libx11-6 \
             python3-gi
 
+      - name: Lint with ruff
+        run: |
+          python3 -m venv "$RUNNER_TEMP/lint"
+          "$RUNNER_TEMP/lint/bin/pip" install --quiet --disable-pip-version-check ruff==0.17.6
+          "$RUNNER_TEMP/lint/bin/ruff" check .
+
+      - name: Check Python syntax of every shipped file
+        run: python3 -m compileall -q screenshot_tool tests
+
       - name: Run unit tests
         run: python3 -m unittest discover -s tests -p 'test_*.py' -v

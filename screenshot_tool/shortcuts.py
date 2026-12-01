@@ -37,24 +37,36 @@ _MODIFIER_ORDER = tuple(dict.fromkeys(_MODIFIER_ALIASES.values()))
 _TOKEN = re.compile(r"<([^<>]+)>")
 
 
-def normalize_shortcut(value: str) -> str:
-    if not isinstance(value, str) or not value.strip():
-        raise HotkeyError("Сочетание клавиш не может быть пустым")
+def split_shortcut(value: str) -> tuple[list[str], str]:
+    """Split a keystring into raw modifier names and the key name.
+
+    Used by both the canonical normalizer and the X11 backend, so the tokenizing
+    rules cannot drift apart.
+    """
+    modifiers: list[str] = []
     remaining = value.strip()
-    modifiers: set[str] = set()
     while remaining.startswith("<"):
         match = _TOKEN.match(remaining)
         if match is None:
-            raise HotkeyError(f"Некорректное сочетание клавиш: {value!r}")
-        raw_modifier = match.group(1).lower()
+            break
+        modifiers.append(match.group(1))
+        remaining = remaining[match.end() :]
+    return modifiers, remaining.strip()
+
+
+def normalize_shortcut(value: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise HotkeyError("Сочетание клавиш не может быть пустым")
+    modifiers: set[str] = set()
+    raw_modifiers, key_name = split_shortcut(value)
+    for raw in raw_modifiers:
+        raw_modifier = raw.lower()
         modifier = _MODIFIER_ALIASES.get(raw_modifier)
         if modifier is None:
-            raise HotkeyError(f"Неизвестный модификатор <{match.group(1)}>")
+            raise HotkeyError(f"Неизвестный модификатор <{raw}>")
         if modifier in modifiers:
             raise HotkeyError(f"Модификатор <{modifier}> указан дважды")
         modifiers.add(modifier)
-        remaining = remaining[match.end() :]
-    key_name = remaining.strip()
     if not key_name or "<" in key_name or ">" in key_name:
         raise HotkeyError(f"Некорректное сочетание клавиш: {value!r}")
     invalid_keyvals = {0, int(Gdk.KEY_VoidSymbol)}

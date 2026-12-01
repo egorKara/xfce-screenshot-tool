@@ -90,6 +90,40 @@ class EditorDestinationTests(unittest.TestCase):
             self.assertEqual(os.stat(result.path).st_mode & 0o777, 0o600)
             self.assertEqual(os.stat(directory).st_mode & 0o777, 0o700)
 
+    def test_template_without_placeholder_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            exporter = EditorExporter(Path(temp_dir) / "cache")
+            with self.assertRaisesRegex(DestinationError, r"\{file\}"):
+                exporter.validate_template(["editor"])
+
+    def test_missing_executable_is_rejected_before_any_file_is_written(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            cache = Path(temp_dir) / "cache"
+            exporter = EditorExporter(cache)
+            with self.assertRaisesRegex(DestinationError, "не найден"):
+                exporter.validate_template(["/nonexistent/editor", "{file}"])
+            self.assertFalse(cache.exists())
+
+    def test_prepared_png_can_be_launched_after_the_upload(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            directory = Path(temp_dir) / "cache"
+            received = Path(temp_dir) / "received.txt"
+            exporter = EditorExporter(directory)
+            helper_code = (
+                "import pathlib,sys; "
+                "pathlib.Path(sys.argv[2]).write_text(sys.argv[1], encoding='utf-8')"
+            )
+            template = [sys.executable, "-c", helper_code, "{file}", str(received)]
+
+            exporter.validate_template(template)
+            path = exporter.save_copy(solid_pixbuf())
+            result, process = exporter.launch_prepared(path, template)
+
+            self.assertEqual(process.wait(timeout=5), 0)
+            self.assertEqual(Path(received.read_text(encoding="utf-8")), path)
+            self.assertEqual(result.path, path)
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+
     def test_cleanup_removes_only_expired_managed_regular_files(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             directory = Path(temp_dir)

@@ -12,15 +12,23 @@ if [ -x "$launcher" ] && [ -n "${DISPLAY:-}" ]; then
 fi
 
 if [ -x "$lib_dir/restore-shortcuts.py" ]; then
-    python3 "$lib_dir/restore-shortcuts.py"
+    # A failed restore must not trap the user in a half-installed state: the backup
+    # stays on disk, so it can still be applied after a reinstall.
+    if ! python3 "$lib_dir/restore-shortcuts.py"; then
+        printf '%s\n' "ВНИМАНИЕ: сочетания XFCE не восстановлены." >&2
+        printf '%s\n' "Резервная копия сохранена: $config_home/screenshot-tool/xfce-takeover.json" >&2
+        printf '%s\n' "Удаление продолжится; копию можно применить после переустановки." >&2
+    fi
 fi
 
 rm -f "$config_home/autostart/screenshot-tool.desktop"
 rm -f "$data_home/applications/screenshot-tool.desktop"
 rm -f "$launcher"
 
-expected_lib_dir="$data_home/screenshot-tool"
-if [ -n "$lib_dir" ] && [ "$lib_dir" = "$expected_lib_dir" ] && [ -d "$lib_dir" ]; then
+# Only delete a directory that is verifiably our installed copy: the marker file
+# is written by the installer, so a user-owned directory that merely happens to
+# live at the same path is never removed.
+if [ -n "$lib_dir" ] && [ -d "$lib_dir" ] && [ -f "$lib_dir/launcher.py" ]; then
     rm -rf "$lib_dir"
 fi
 

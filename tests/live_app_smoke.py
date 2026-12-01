@@ -73,7 +73,7 @@ def main() -> int:
         application._confirm_takeover = lambda _conflicts, _parent: True
         notices: list[str] = []
         errors: list[str] = []
-        application._notify = notices.append
+        application._notify = lambda message, actions=(): notices.append(message)
         application._report_error = lambda title, message: errors.append(f"{title}: {message}")
 
         sender = XTestSender()
@@ -195,7 +195,7 @@ def main() -> int:
         restarted.config_store = store
         restarted.editor = EditorExporter(temp / "editor-restarted")
         restarted._confirm_takeover = lambda _conflicts, _parent: False
-        restarted._notify = lambda _message: None
+        restarted._notify = lambda _message, actions=(): None
         restarted._report_error = (
             lambda title, message: restart_errors.append(f"{title}: {message}")
         )

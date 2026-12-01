@@ -3,7 +3,6 @@ from __future__ import annotations
 import ctypes
 import ctypes.util
 import itertools
-import re
 from collections.abc import Callable
 from typing import Any
 
@@ -14,10 +13,11 @@ gi.require_version("GLib", "2.0")
 from gi.repository import Gdk, GLib
 
 from .errors import HotkeyError
-from .shortcuts import normalize_shortcut
+from .shortcuts import normalize_shortcut, split_shortcut
 
 
 KEY_PRESS = 2
+MAPPING_NOTIFY = 34
 GRAB_MODE_ASYNC = 1
 BAD_ACCESS = 10
 
@@ -30,8 +30,6 @@ MOD3_MASK = 1 << 5
 MOD4_MASK = 1 << 6
 MOD5_MASK = 1 << 7
 CORE_MODIFIER_MASK = 0xFF
-
-_TOKEN = re.compile(r"<([^<>]+)>")
 
 
 class XErrorEvent(ctypes.Structure):
@@ -115,6 +113,9 @@ class X11HotkeyBackend:
         self.event_index: dict[tuple[int, int], str] = {}
         self._errors: list[int] = []
         self._error_callback = self.ErrorHandler(self._record_error)
+        # XGetModifierMapping is a server round trip; cache it and drop the cache
+        # only when the server reports a mapping change.
+        self._modifier_map_cache: dict[int, int] | None = None
         self.lock_masks = self._detect_lock_masks()
         self.watch_id = GLib.io_add_watch(
             self.fd,
@@ -169,6 +170,8 @@ class X11HotkeyBackend:
         return keycode
 
     def _modifier_map(self) -> dict[int, int]:
+        if self._modifier_map_cache is not None:
+            return self._modifier_map_cache
         pointer = self.xlib.XGetModifierMapping(self.display)
         if not pointer:
             raise HotkeyError("X11 не вернул карту модификаторов")
@@ -190,6 +193,7 @@ class X11HotkeyBackend:
                     keycode = int(mapping.modifiermap[index * mapping.max_keypermod + offset])
                     if keycode:
                         result[keycode] = mask
+            self._modifier_map_cache = result
             return result
         finally:
             self.xlib.XFreeModifiermap(pointer)
@@ -211,17 +215,10 @@ class X11HotkeyBackend:
 
     def _parse(self, keystring: str) -> tuple[str, int, int]:
         normalized = normalize_shortcut(keystring)
-        remaining = normalized
-        modifiers: list[str] = []
-        while remaining.startswith("<"):
-            match = _TOKEN.match(remaining)
-            if match is None:
-                break
-            modifiers.append(match.group(1))
-            remaining = remaining[match.end() :]
-        keyval = Gdk.keyval_from_name(remaining)
+        modifiers, key_name = split_shortcut(normalized)
+        keyval = Gdk.keyval_from_name(key_name)
         if keyval in (0, Gdk.KEY_VoidSymbol):
-            raise HotkeyError(f"Неизвестная X11-клавиша: {remaining}")
+            raise HotkeyError(f"Неизвестная X11-клавиша: {key_name}")
         dynamic = {
             "Alt": self._mask_for_keysym(Gdk.KEY_Alt_L, MOD1_MASK),
             "Super": self._mask_for_keysym(Gdk.KEY_Super_L, MOD4_MASK),
@@ -317,8 +314,11 @@ class X11HotkeyBackend:
         if condition & (GLib.IO_HUP | GLib.IO_ERR):
             return False
         event = XEvent()
-        while self.xlib.XPending(self.display):
+        while self.display and self.xlib.XPending(self.display):
             self.xlib.XNextEvent(self.display, ctypes.byref(event))
+            if event.type == MAPPING_NOTIFY:
+                self._modifier_map_cache = None
+                continue
             if event.type != KEY_PRESS:
                 continue
             keycode = int(event.xkey.keycode)
@@ -326,9 +326,13 @@ class X11HotkeyBackend:
             normalized = self.event_index.get((keycode, state))
             if normalized is None:
                 continue
-            _code, _mods, _variants, handler, user_data = self.bindings[normalized]
+            binding = self.bindings.get(normalized)
+            if binding is None:
+                continue
+            _code, _mods, _variants, handler, user_data = binding
             handler(normalized, user_data)
-        return True
+            # A handler may rebind or shut the backend down; never touch a closed display.
+        return bool(self.display)
 
     def close(self) -> None:
         if not self.display:
@@ -340,3 +344,4 @@ class X11HotkeyBackend:
             self.watch_id = 0
         self.xlib.XCloseDisplay(self.display)
         self.display = None
+        self._modifier_map_cache = None

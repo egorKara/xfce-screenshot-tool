@@ -10,7 +10,7 @@ gi.require_version("Gdk", "3.0")
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gdk, Gtk
 
-from .config import CAPTURE_MODES, DESTINATIONS, Settings
+from .config import CAPTURE_MODES, DESTINATIONS, MAX_CAPTURE_DELAY, Settings
 from .errors import ScreenshotToolError
 from .geometry import Rect, rect_from_points
 
@@ -164,10 +164,13 @@ class SettingsDialog(Gtk.Dialog):
         )
         self.settings = settings
         self.save_callback = save_callback
+        # Saving may block for a few seconds (hotkey re-registration retries run the
+        # main loop); a second response arriving meanwhile must not re-enter it.
+        self._saving = False
         self.add_button("Отмена", Gtk.ResponseType.CANCEL)
         self.add_button("Сохранить", Gtk.ResponseType.OK)
         self.set_default_response(Gtk.ResponseType.OK)
-        self.set_default_size(580, 470)
+        self.set_default_size(580, 520)
 
         content = self.get_content_area()
         content.set_border_width(16)
@@ -200,6 +203,15 @@ class SettingsDialog(Gtk.Dialog):
         self.ask_filename.set_active(settings.ask_filename)
         grid.attach(self.ask_filename, 1, row, 1, 1)
         row += 1
+        label = Gtk.Label(label="Задержка перед снимком", xalign=0)
+        self.delay_spin = Gtk.SpinButton.new_with_range(0, MAX_CAPTURE_DELAY, 1)
+        self.delay_spin.set_value(settings.capture_delay_seconds)
+        self.delay_spin.set_tooltip_text(
+            "Секунды до снимка: успевает открыться меню, тултип или подсказка"
+        )
+        grid.attach(label, 0, row, 1, 1)
+        grid.attach(self.delay_spin, 1, row, 1, 1)
+        row += 1
         label = Gtk.Label(label="Назначение горячих клавиш", xalign=0)
         self.destination_combo = Gtk.ComboBoxText()
         for destination in DESTINATIONS:
@@ -230,9 +242,12 @@ class SettingsDialog(Gtk.Dialog):
         self.show_all()
 
     def _on_response(self, _dialog: Gtk.Dialog, response: int) -> None:
+        if self._saving:
+            return
         if response != Gtk.ResponseType.OK:
             self.destroy()
             return
+        self._saving = True
         try:
             editor_text = self.editor_entry.get_text().strip()
             editor_argv = shlex.split(editor_text) if editor_text else []
@@ -244,16 +259,46 @@ class SettingsDialog(Gtk.Dialog):
                 default_destination=self.destination_combo.get_active_id(),
                 save_directory=self.directory_entry.get_text(),
                 ask_filename=self.ask_filename.get_active(),
+                capture_delay_seconds=int(self.delay_spin.get_value()),
                 editor_argv=editor_argv,
             ).validate()
             self.save_callback(candidate, self)
         except (ScreenshotToolError, ValueError) as exc:
+            self._saving = False
             show_error(self, "Настройки не сохранены", str(exc))
             return
         self.destroy()
 
 
+def logical_screen_extent(display) -> tuple[int, int] | None:
+    """Bounding box of all monitors in logical (device-independent) points.
+
+    GTK window geometry is expressed in logical points, while the root pixbuf is in
+    physical pixels; on a scaled display the two differ by the scale factor. The
+    extent is measured from the monitors rather than from the pixbuf so that the
+    overlay also lands correctly with fractional and per-monitor scaling.
+    """
+    try:
+        count = display.get_n_monitors()
+    except Exception:
+        return None
+    width = height = 0
+    for index in range(count):
+        monitor = display.get_monitor(index)
+        if monitor is None:
+            continue
+        geometry = monitor.get_geometry()
+        width = max(width, geometry.x + geometry.width)
+        height = max(height, geometry.y + geometry.height)
+    if width <= 0 or height <= 0:
+        return None
+    return width, height
+
+
 class RegionSelector(Gtk.Window):
+    BANNER = Rect(20, 20, 600, 62)
+    BORDER_MARGIN = 4
+
     def __init__(
         self,
         snapshot,
@@ -265,15 +310,29 @@ class RegionSelector(Gtk.Window):
         # XFCE panels by work-area constraints, corrupting root coordinates.
         super().__init__(type=Gtk.WindowType.POPUP)
         self.snapshot = snapshot
+        # Gdk.cairo_set_source_pixbuf() allocates a fresh surface and copies every
+        # pixel on each call, so converting the snapshot once keeps a full-screen
+        # copy out of every motion event.
+        self.snapshot_surface = self._create_snapshot_surface()
         self.root_rect = root_rect
         self.selected_callback = selected_callback
         self.cancel_callback = cancel_callback
+        # Physical pixels of the snapshot: the pointer reports logical points, so the
+        # ratio between the two is what converts a selection back to pixels.
+        self.pixel_width = int(snapshot.get_width())
+        self.pixel_height = int(snapshot.get_height())
+        extent = logical_screen_extent(self.get_display())
+        if extent is None:
+            self.logical_width, self.logical_height = root_rect.width, root_rect.height
+        else:
+            self.logical_width, self.logical_height = extent
         self.start: tuple[int, int] | None = None
         self.end: tuple[int, int] | None = None
         self.selection: Rect | None = None
         self.dragging = False
         self.finished = False
         self.seat = None
+        self._last_rect: Rect | None = None
 
         self.set_title("Выбор области")
         self.set_decorated(False)
@@ -283,12 +342,14 @@ class RegionSelector(Gtk.Window):
         self.set_accept_focus(True)
         self.set_resizable(False)
         self.set_type_hint(Gdk.WindowTypeHint.SPLASHSCREEN)
-        self.move(root_rect.x, root_rect.y)
-        self.set_default_size(root_rect.width, root_rect.height)
-        self.resize(root_rect.width, root_rect.height)
+        # The overlay starts at the top-left of the screen and is sized in logical
+        # points; the scale factors are derived from what is actually allocated.
+        self.move(0, 0)
+        self.set_default_size(self.logical_width, self.logical_height)
+        self.resize(self.logical_width, self.logical_height)
 
         self.area = Gtk.DrawingArea()
-        self.area.set_size_request(root_rect.width, root_rect.height)
+        self.area.set_size_request(self.logical_width, self.logical_height)
         self.area.set_can_focus(True)
         self.area.add_events(
             Gdk.EventMask.BUTTON_PRESS_MASK
@@ -305,10 +366,31 @@ class RegionSelector(Gtk.Window):
         self.connect("map-event", self._on_map)
         self.connect("destroy", self._on_destroy)
 
+    def _create_snapshot_surface(self):
+        return Gdk.cairo_surface_create_from_pixbuf(self.snapshot, 1, None)
+
+    def _logical_size(self) -> tuple[int, int]:
+        """Size of the overlay in logical points, as it is on screen right now."""
+        width = getattr(self.area, "get_allocated_width", lambda: 0)()
+        height = getattr(self.area, "get_allocated_height", lambda: 0)()
+        if width < 2 or height < 2:
+            width, height = self.logical_width, self.logical_height
+        return max(1, int(width)), max(1, int(height))
+
+    def _scale_factors(self) -> tuple[float, float]:
+        """Physical pixels per logical point, per axis.
+
+        Gdk's single scale factor is wrong as soon as two monitors have different
+        DPI; the allocated size always describes what is really on screen.
+        """
+        width, height = self._logical_size()
+        return self.pixel_width / width, self.pixel_height / height
+
     def _clamp(self, x: float, y: float) -> tuple[int, int]:
+        width, height = self._logical_size()
         return (
-            max(0, min(self.root_rect.width, int(round(x)))),
-            max(0, min(self.root_rect.height, int(round(y)))),
+            max(0, min(width, int(round(x)))),
+            max(0, min(height, int(round(y)))),
         )
 
     def _current_rect(self) -> Rect | None:
@@ -317,26 +399,61 @@ class RegionSelector(Gtk.Window):
         rect = rect_from_points(*self.start, *self.end)
         return None if rect.is_empty else rect
 
-    def _draw(self, _area: Gtk.DrawingArea, cr) -> bool:
-        Gdk.cairo_set_source_pixbuf(cr, self.snapshot, 0, 0)
-        cr.paint()
-        cr.set_source_rgba(0.0, 0.0, 0.0, 0.48)
-        cr.paint()
+    def _refresh(self) -> None:
+        """Repaint only the area whose appearance changed."""
         rect = self._current_rect()
-        if rect is not None:
-            cr.save()
-            cr.rectangle(rect.x, rect.y, rect.width, rect.height)
-            cr.clip()
-            Gdk.cairo_set_source_pixbuf(cr, self.snapshot, 0, 0)
+        if rect == self._last_rect:
+            return
+        previous = self._last_rect
+        self._last_rect = rect
+        for area in (previous, rect):
+            if area is None:
+                self.area.queue_draw()
+                return
+            margin = self.BORDER_MARGIN
+            self.area.queue_draw_area(
+                area.x - margin,
+                area.y - margin,
+                area.width + 2 * margin,
+                area.height + 2 * margin,
+            )
+        banner = self.BANNER
+        self.area.queue_draw_area(banner.x, banner.y, banner.width, banner.height)
+
+    def _paint_dim(self, cr, rect: Rect | None) -> None:
+        """Dim everything outside the selection without repainting the snapshot twice."""
+        cr.set_source_rgba(0.0, 0.0, 0.0, 0.48)
+        if rect is None:
             cr.paint()
-            cr.restore()
+            return
+        width, height = self._logical_size()
+        cr.rectangle(0, 0, width, max(0, rect.y))
+        cr.rectangle(0, rect.bottom, width, max(0, height - rect.bottom))
+        cr.rectangle(0, rect.y, max(0, rect.x), rect.height)
+        cr.rectangle(rect.right, rect.y, max(0, width - rect.right), rect.height)
+        cr.fill()
+
+    def _draw(self, _area: Gtk.DrawingArea, cr) -> bool:
+        # The snapshot is painted through a scaled transform so that its physical
+        # pixels fill the logical window; everything drawn afterwards (dim, border,
+        # banner) stays in logical points and keeps crisp text.
+        scale_x, scale_y = self._scale_factors()
+        cr.save()
+        cr.scale(scale_x, scale_y)
+        cr.set_source_surface(self.snapshot_surface, 0, 0)
+        cr.paint()
+        cr.restore()
+        rect = self._current_rect()
+        self._paint_dim(cr, rect)
+        if rect is not None:
             cr.set_line_width(2.0)
             cr.set_source_rgb(0.15, 0.65, 1.0)
             cr.rectangle(rect.x + 1, rect.y + 1, max(0, rect.width - 2), max(0, rect.height - 2))
             cr.stroke()
 
+        banner = self.BANNER
         cr.set_source_rgba(0.0, 0.0, 0.0, 0.78)
-        cr.rectangle(20, 20, 600, 62)
+        cr.rectangle(banner.x, banner.y, banner.width, banner.height)
         cr.fill()
         cr.set_source_rgb(1.0, 1.0, 1.0)
         cr.select_font_face("Sans", 0, 0)
@@ -356,14 +473,14 @@ class RegionSelector(Gtk.Window):
         self.end = self.start
         self.selection = None
         self.dragging = True
-        self.area.queue_draw()
+        self._refresh()
         return True
 
     def _motion(self, _widget, event) -> bool:
         if not self.dragging:
             return False
         self.end = self._clamp(event.x, event.y)
-        self.area.queue_draw()
+        self._refresh()
         return True
 
     def _button_release(self, _widget, event) -> bool:
@@ -416,11 +533,16 @@ class RegionSelector(Gtk.Window):
             return
         self.finished = True
         self._release_grab()
+        scale_x, scale_y = self._scale_factors()
+        left = int(round(rect.x * scale_x))
+        top = int(round(rect.y * scale_y))
+        right = int(round(rect.right * scale_x))
+        bottom = int(round(rect.bottom * scale_y))
         absolute = Rect(
-            rect.x + self.root_rect.x,
-            rect.y + self.root_rect.y,
-            rect.width,
-            rect.height,
+            left + self.root_rect.x,
+            top + self.root_rect.y,
+            max(1, right - left),
+            max(1, bottom - top),
         )
         self.destroy()
         self.selected_callback(absolute)
@@ -434,6 +556,7 @@ class RegionSelector(Gtk.Window):
         self.cancel_callback()
 
     def _on_destroy(self, *_args) -> None:
+        self.snapshot_surface = None
         self._release_grab()
         if not self.finished:
             self.finished = True

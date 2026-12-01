@@ -11,11 +11,29 @@ autostart_dir="$config_home/autostart"
 launcher="$bin_dir/screenshot-tool"
 
 install -d -m 0755 "$bin_dir" "$app_dir" "$autostart_dir"
-install -d -m 0755 "$lib_dir" "$lib_dir/screenshot_tool"
+install -d -m 0755 "$lib_dir"
 
-for source in "$project_dir"/screenshot_tool/*.py; do
-    install -m 0644 "$source" "$lib_dir/screenshot_tool/$(basename -- "$source")"
-done
+# Copy the package tree recursively so subpackages survive installation; byte-code
+# caches are build artefacts of the source tree and must never be installed.
+# Positional parameters, not shell variables: /bin/sh functions have no locals, so a
+# variable written by a nested call would leak back into its caller's loop.
+copy_package() {
+    for entry in "$1"/* "$1"/.[!.]*; do
+        [ -e "$entry" ] || continue
+        name=$(basename -- "$entry")
+        case $name in
+            __pycache__|*.pyc|*.pyo) continue ;;
+        esac
+        if [ -d "$entry" ]; then
+            copy_package "$entry" "$2/$name"
+        elif [ -f "$entry" ]; then
+            install -d -m 0755 "$2"
+            install -m 0644 "$entry" "$2/$name"
+        fi
+    done
+}
+
+copy_package "$project_dir/screenshot_tool" "$lib_dir/screenshot_tool"
 install -m 0755 "$project_dir/bin/screenshot-tool" "$lib_dir/launcher.py"
 install -m 0755 "$project_dir/bin/restore-shortcuts" "$lib_dir/restore-shortcuts.py"
 

@@ -22,7 +22,7 @@ class Rect:
     def is_empty(self) -> bool:
         return self.width <= 0 or self.height <= 0
 
-    def intersect(self, other: "Rect") -> "Rect | None":
+    def intersect(self, other: Rect) -> Rect | None:
         x1 = max(self.x, other.x)
         y1 = max(self.y, other.y)
         x2 = min(self.right, other.right)
@@ -31,7 +31,7 @@ class Rect:
             return None
         return Rect(x1, y1, x2 - x1, y2 - y1)
 
-    def relative_to(self, parent: "Rect") -> "Rect":
+    def relative_to(self, parent: Rect) -> Rect:
         return Rect(self.x - parent.x, self.y - parent.y, self.width, self.height)
 
 
